@@ -1,4 +1,5 @@
 import { createSignal, createEffect, onCleanup, onMount, Show, For } from "solid-js";
+import { createStore, reconcile } from "solid-js/store";
 import styles from "./App.module.css";
 import {
   Thermometer,
@@ -30,7 +31,7 @@ import {
   Minus,
   Info,
 } from "lucide-solid";
-import type { IPayloadESP32, IControlStatus } from "./types/esp32";
+import type { IPayloadESP32 } from "./types/esp32";
 import { createDeviceWebSocket, type ConnectionState } from "./hooks/useDeviceWebSocket";
 import { EChart } from "./components/EChart";
 import { Sparkline } from "./components/Sparkline";
@@ -40,28 +41,19 @@ import { listScenarioRuns, type ScenarioRun } from "./services/api";
 import { gaugeOption, trendOption, pressureOption, computeVPD, classifyVPD } from "./lib/charts";
 import {
   getDevice,
-  sendControl,
   emergencyReset,
-  createCommand,
   getLatestTelemetry,
   getTelemetryHistory,
   listActiveAlarms,
   ackAlarm,
-  listSchedules,
-  createSchedule,
-  updateSchedule,
-  deleteSchedule,
-  enableSchedule,
-  disableSchedule,
   type IAlarmEvent,
-  type ITelemetryRecord,
-  type ISchedule
+  type ITelemetryRecord
 } from "./services/api";
 
 // ─── Configuração ──────────────────────────────────────
 const DEVICE_ID = import.meta.env.VITE_DEVICE_ID || "esp32-001";
 
-type Tab = "painel" | "controle" | "alarmes" | "historico" | "agendamentos" | "sistema" | "cenarios";
+type Tab = "painel" | "alarmes" | "historico" | "agendamentos" | "sistema" | "cenarios";
 
 // ─── Estado padrão (fallback quando offline) ───────────
 const DEFAULT_PAYLOAD: IPayloadESP32 = {
@@ -106,17 +98,17 @@ export default function App() {
   const [isDark, setIsDark] = createSignal(true);
   const [sysData, setSysData] = createSignal<IPayloadESP32>(DEFAULT_PAYLOAD);
   const [backendOnline, setBackendOnline] = createSignal(false);
-  const [scenarioRuns, setScenarioRuns] = createSignal<ScenarioRun[]>([]);
+  const [scenarioRuns, setScenarioRuns] = createStore<ScenarioRun[]>([]);
   const [scenariosOnline, setScenariosOnline] = createSignal(false);
   const [demonstration, setDemonstration] = createSignal(false);
   const [seenFailures, setSeenFailures] = createSignal<string[]>([]);
   // Runs arrive newest first. Past failures belong in history; uncertainty remains actionable.
-  const scenarioFailure = () => scenarioRuns().find((r, index) => (r.status === 'uncertain' || (index === 0 && r.status === 'failed')) && !seenFailures().includes(r.id + r.error_code));
+  const scenarioFailure = () => scenarioRuns.find((r, index) => (r.status === 'uncertain' || (index === 0 && r.status === 'failed')) && !seenFailures().includes(r.id + r.error_code));
   let loadingScenarioRuns = false;
   async function refreshScenarioRuns() {
     if (loadingScenarioRuns) return;
     loadingScenarioRuns = true;
-    try { setScenarioRuns(await listScenarioRuns(DEVICE_ID)); setScenariosOnline(true); }
+    try { setScenarioRuns(reconcile((await listScenarioRuns(DEVICE_ID)) ?? [])); setScenariosOnline(true); }
     catch { setScenariosOnline(false); }
     finally { loadingScenarioRuns = false; }
   }
@@ -138,19 +130,6 @@ export default function App() {
   const [alarms, setAlarms] = createSignal<IAlarmEvent[]>([]);
   const [telemetryHistory, setTelemetryHistory] = createSignal<ITelemetryRecord[]>([]);
 
-  // Schedule state
-  const [schedules, setSchedules] = createSignal<ISchedule[]>([]);
-  const [showScheduleModal, setShowScheduleModal] = createSignal(false);
-  const [editingSchedule, setEditingSchedule] = createSignal<ISchedule | null>(null);
-  const [scheduleForm, setScheduleForm] = createSignal({
-    name: '',
-    valve_number: 1,
-    schedule_type: 'one_time' as string,
-    start_at: '',
-    duration_sec: 1800,
-    is_enabled: true,
-  });
-
   // Histórico de coleta paginado (server-side, independente do gráfico)
   const HISTORY_PAGE_SIZE = 15;
   const [histRecords, setHistRecords] = createSignal<ITelemetryRecord[]>([]);
@@ -169,17 +148,6 @@ export default function App() {
       })
       .catch((err) => console.warn("[API] Erro ao buscar histórico de coleta:", err))
       .finally(() => setHistLoading(false));
-  }
-
-  // Sinal e helper para o Modal de Confirmação de UX
-  const [confirmDialog, setConfirmDialog] = createSignal<{ title: string; onConfirm: () => void } | null>(null);
-
-  function confirmToggle(label: string, currentValue: boolean, onConfirm: () => void) {
-    const actionText = currentValue ? "desligar" : "ligar";
-    setConfirmDialog({
-      title: `Deseja realmente ${actionText} "${label}"?`,
-      onConfirm
-    });
   }
 
   // ─── Theme ─────────────────────────────────────────
@@ -274,66 +242,6 @@ export default function App() {
     }
   });
 
-  // Ao abrir a aba de agendamentos, recarrega os dados.
-  createEffect(() => {
-    if (activeTab() === "agendamentos") {
-      loadSchedules();
-    }
-  });
-
-  // ─── Enviar controle ao backend ────────────────────
-  async function handleControlChange(newControl: IControlStatus) {
-    if (!backendOnline()) {
-      setControlError("Backend offline. Comando não enviado.");
-      return;
-    }
-    setSending(true);
-    setControlError(null);
-    try {
-      await sendControl(DEVICE_ID, newControl);
-    } catch (err) {
-      console.error("[API] Erro ao enviar controle:", err);
-      setControlError(err instanceof Error ? err.message : "Erro ao enviar comando.");
-    } finally {
-      setSending(false);
-    }
-  }
-
-  const controlsDisabled = () =>
-    sending() || !backendOnline() || !isOnline() || sysData().seguranca.parada_emergencia;
-
-  async function sendValveCommand(targetChannel: string, desiredState: boolean) {
-    if (controlsDisabled()) {
-      setControlError("Controle bloqueado: verifique backend, ESP32 e parada de emergência.");
-      return;
-    }
-
-    setSending(true);
-    setControlError(null);
-    try {
-      await createCommand({
-        device_id: DEVICE_ID,
-        action: desiredState ? "open_valve" : "close_valve",
-        target_channel: targetChannel,
-        origin: "web_manual",
-        actor: "operator",
-      });
-      window.setTimeout(fetchAllData, 1200);
-    } catch (err) {
-      console.error("[API] Erro ao enviar comando manual:", err);
-      setControlError(err instanceof Error ? err.message : "Erro ao enviar comando manual.");
-    } finally {
-      setSending(false);
-    }
-  }
-
-  function requestValveToggle(label: string, currentValue: boolean, targetChannel: string) {
-    const nextValue = !currentValue;
-    confirmToggle(label, currentValue, () => {
-      void sendValveCommand(targetChannel, nextValue);
-    });
-  }
-
   // ─── Parada de Emergência ─────────────────────────
   async function handleEmergencyReset() {
     setSending(true);
@@ -357,121 +265,6 @@ export default function App() {
     } catch (err) {
       console.error("[API] Erro ao reconhecer alarme:", err);
     }
-  }
-
-  // ─── Schedule Functions ─────────────────────────────
-  async function loadSchedules() {
-    try {
-      const data = await listSchedules();
-      setSchedules(data ?? []);
-    } catch (err) {
-      console.warn("[API] Erro ao buscar agendamentos:", err);
-    }
-  }
-
-  // datetime-local inputs use "YYYY-MM-DDTHH:mm" (sem segundos/timezone),
-  // mas o backend espera RFC3339 (*time.Time) — sem isso o decode falha com 400.
-  function toDatetimeLocalValue(iso: string | null): string {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return '';
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  }
-
-  function fromDatetimeLocalValue(value: string): string | null {
-    if (!value) return null;
-    const d = new Date(value);
-    if (isNaN(d.getTime())) return null;
-    return d.toISOString();
-  }
-
-  function resetScheduleForm() {
-    setEditingSchedule(null);
-    setScheduleForm({
-      name: '',
-      valve_number: 1,
-      schedule_type: 'one_time',
-      start_at: '',
-      duration_sec: 1800,
-      is_enabled: true,
-    });
-  }
-
-  function openEditSchedule(schedule: ISchedule) {
-    setEditingSchedule(schedule);
-    setScheduleForm({
-      name: schedule.name,
-      valve_number: schedule.valve_number,
-      schedule_type: schedule.schedule_type,
-      start_at: toDatetimeLocalValue(schedule.start_at),
-      duration_sec: schedule.duration_sec,
-      is_enabled: schedule.is_enabled,
-    });
-    setShowScheduleModal(true);
-  }
-
-  async function handleScheduleSubmit(e: Event) {
-    e.preventDefault();
-    const form = scheduleForm();
-    const editing = editingSchedule();
-    try {
-      const start_at = fromDatetimeLocalValue(form.start_at);
-      if (editing) {
-        await updateSchedule(editing.id, {
-          name: form.name,
-          valve_number: form.valve_number,
-          schedule_type: form.schedule_type,
-          start_at,
-          duration_sec: form.duration_sec,
-          is_enabled: form.is_enabled,
-        });
-      } else {
-        await createSchedule({
-          name: form.name,
-          valve_number: form.valve_number,
-          schedule_type: form.schedule_type,
-          start_at,
-          duration_sec: form.duration_sec,
-          is_enabled: form.is_enabled,
-        });
-      }
-      await loadSchedules();
-      setShowScheduleModal(false);
-      resetScheduleForm();
-    } catch (err) {
-      console.error("[API] Erro ao salvar agendamento:", err);
-    }
-  }
-
-  async function handleDeleteSchedule(id: string) {
-    if (!confirm('Excluir este agendamento?')) return;
-    try {
-      await deleteSchedule(id);
-      await loadSchedules();
-    } catch (err) {
-      console.error("[API] Erro ao excluir agendamento:", err);
-    }
-  }
-
-  async function handleToggleSchedule(schedule: ISchedule) {
-    try {
-      if (schedule.is_enabled) {
-        await disableSchedule(schedule.id);
-      } else {
-        await enableSchedule(schedule.id);
-      }
-      await loadSchedules();
-    } catch (err) {
-      console.error("[API] Erro ao alterar agendamento:", err);
-    }
-  }
-
-  // Helper para atualizar controle
-  function updateControl(updater: (prev: IControlStatus) => IControlStatus) {
-    const newControl = updater(sysData().controle);
-    setSysData((prev: IPayloadESP32) => ({ ...prev, controle: newControl }));
-    handleControlChange(newControl);
   }
 
   // ─── Atalhos reactivos ────────────────────────────
@@ -515,20 +308,18 @@ export default function App() {
   const navItems: { id: Tab; label: string; icon: any }[] = [
     { id: "painel", label: "Painel", icon: LayoutDashboard },
     { id: "cenarios", label: "Cenários", icon: Waves },
-    { id: "controle", label: "Controle & Agenda", icon: Power },
+    { id: "agendamentos", label: "Agendamentos", icon: Calendar },
     { id: "alarmes", label: "Alarmes", icon: AlertTriangle },
     { id: "historico", label: "Histórico", icon: FileText },
-    { id: "agendamentos", label: "Agendamentos", icon: Calendar },
     { id: "sistema", label: "Sistema", icon: Cpu },
   ];
 
   const pageMeta: Record<Tab, { title: string; subtitle: string }> = {
     cenarios: { title: "Cenários de irrigação", subtitle: "Planeje, visualize e acompanhe sua estufa." },
     painel: { title: "Painel da Estufa", subtitle: "Telemetria crucial em tempo real" },
-    controle: { title: "Controle & Agenda", subtitle: "Telecomando manual e horários locais" },
     alarmes: { title: "Alarmes Operacionais", subtitle: "Supervisão de eventos do dispositivo" },
     historico: { title: "Histórico de Coleta", subtitle: "Leituras de telemetria registradas" },
-    agendamentos: { title: "Agendamentos", subtitle: "Executados no ESP32 (RTC) — funcionam mesmo sem internet" },
+    agendamentos: { title: "Agendamentos", subtitle: "Programação dos cenários e histórico de execuções" },
     sistema: { title: "Sistema & Dispositivo", subtitle: "Diagnóstico do controlador ESP32" },
   };
 
@@ -569,6 +360,7 @@ export default function App() {
               return (
                 <button
                   class={`${styles.navItem} ${activeTab() === item.id ? styles.navActive : ""}`}
+                  aria-current={activeTab() === item.id ? "page" : undefined}
                   onClick={() => goTo(item.id)}
                 >
                   <Icon size={18} />
@@ -622,7 +414,9 @@ export default function App() {
           </Show>
         </header>
         {/* Em Cenários vira toast para não deslocar o modelo 3D e o painel. */}
-        <Show when={scenarioFailure()}>{failure => <div class={activeTab() === 'cenarios' ? `${scenarioStyles.toasts} ${scenarioStyles.toastsTop}` : undefined}><div class={scenarioStyles.warning} role="alert"><AlertTriangle size={17} /><div><strong>{failure().status === 'uncertain' ? 'Execução sem confirmação' : 'Falha registrada'}</strong><p>{failure().message || 'Uma execução precisa de atenção.'}</p></div><button onClick={() => { goTo('cenarios'); document.getElementById('scenario-history')?.click(); }}>Ver histórico</button><button aria-label="Dispensar aviso desta execução" onClick={() => setSeenFailures(v => [...v, failure().id + failure().error_code])}>×</button></div></div>}</Show>
+        <Show when={scenarioFailure()}>{failure => <div class={activeTab() === 'cenarios' ? `${scenarioStyles.toasts} ${scenarioStyles.toastsTop}` : undefined}><div class={scenarioStyles.warning} role="alert"><AlertTriangle size={17} /><div><strong>{failure().status === 'uncertain' ? 'Execução sem confirmação' : 'Falha registrada'}</strong><p>{failure().message || 'Uma execução precisa de atenção.'}</p></div><button onClick={() => { goTo('agendamentos'); document.getElementById('execution-history')?.focus(); }}>Ver histórico</button><button aria-label="Dispensar aviso desta execução" onClick={() => setSeenFailures(v => [...v, failure().id + failure().error_code])}>×</button></div></div>}</Show>
+
+        <Show when={controlError()}><div class={scenarioStyles.error} role="alert">{controlError()}</div></Show>
 
         {/* PARADA DE EMERGÊNCIA (Sempre Visível) */}
         <Show when={sysData().seguranca.parada_emergencia}>
@@ -787,185 +581,13 @@ export default function App() {
           </div>
         </Show>
 
-        <Show when={activeTab() === 'cenarios'}>
-          <Scenarios device={DEVICE_ID} online={deviceOnline()} backend={scenariosOnline()}
+        <Show when={(activeTab() === 'cenarios' || activeTab() === 'agendamentos') && activeTab()} keyed>
+          {tab => <Scenarios agendaPage={tab === 'agendamentos'} device={DEVICE_ID} online={deviceOnline()} backend={scenariosOnline()}
             supported={sysData().capabilities?.includes('scenarios_v1') ?? false}
             valveSupported={sysData().capabilities?.includes('valves_v1') ?? false}
-            outputs={sysData().status_sistema.operacao.saidas_ativas} runs={scenarioRuns()} refresh={refreshScenarioRuns}
+            outputs={sysData().status_sistema.operacao.saidas_ativas} runs={scenarioRuns} refresh={refreshScenarioRuns}
             flow={sysData().status_sistema.sensores.hidraulica.fluxo_detectado}
-            demonstration={demonstration()} onDemonstrationChange={setDemonstration} emergency={sysData().seguranca.parada_emergencia} />
-        </Show>
-
-        {/* ─── PÁGINA 2: CONTROLE & AGENDA ────────────── */}
-        <Show when={activeTab() === 'controle' && sysData().capabilities?.some(c => c === 'scenarios_v1' || c === 'valves_v1')}>
-          <div class={scenarioStyles.panel}><h2>Controle por cenário hidráulico</h2><p>Este controlador usa as válvulas e a bomba do modelo da estufa. Selecione uma combinação completa na aba Cenários.</p><button onClick={() => goTo('cenarios')}>Abrir Cenários</button></div>
-        </Show>
-        <Show when={activeTab() === "controle" && !sysData().capabilities?.some(c => c === 'scenarios_v1' || c === 'valves_v1')}>
-          <div class={styles.twoCol}>
-            {/* Telecomando Manual */}
-            <section class={styles.panel}>
-              <div class={styles.panelHead}>
-                <Power size={16} /> Telecomando Manual
-              </div>
-              <div class={styles.panelBody}>
-                <div class={styles.actionGroup}>
-                  <div class={styles.actionTitle}>Irrigação</div>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Válvula 1</span>
-                    <div class={styles.toggle}>
-                      <input type="checkbox" checked={c().telecomando.irrigacao.conjunto_1} disabled={controlsDisabled()}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          requestValveToggle("Irrigação Válvula 1", c().telecomando.irrigacao.conjunto_1, "irrigacao_conj1");
-                        }} />
-                      <span class={styles.slider}></span>
-                    </div>
-                  </label>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Válvula 2</span>
-                    <div class={styles.toggle}>
-                      <input type="checkbox" checked={c().telecomando.irrigacao.conjunto_2} disabled={controlsDisabled()}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          requestValveToggle("Irrigação Válvula 2", c().telecomando.irrigacao.conjunto_2, "irrigacao_conj2");
-                        }} />
-                      <span class={styles.slider}></span>
-                    </div>
-                  </label>
-                </div>
-
-                <div class={styles.actionGroup} style={{ "margin-bottom": "0" }}>
-                  <div class={styles.actionTitle}>Fertirrigação Soluções</div>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Solução 1 - Válvula 1</span>
-                    <div class={styles.toggle}>
-                      <input type="checkbox" checked={c().telecomando.adubacao.solucao_1.bag_1} disabled={controlsDisabled()}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          requestValveToggle("Adubação Solução 1 Válvula 1", c().telecomando.adubacao.solucao_1.bag_1, "adubacao_sol1_bag1");
-                        }} />
-                      <span class={styles.slider}></span>
-                    </div>
-                  </label>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Solução 1 - Válvula 2</span>
-                    <div class={styles.toggle}>
-                      <input type="checkbox" checked={c().telecomando.adubacao.solucao_1.bag_2} disabled={controlsDisabled()}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          requestValveToggle("Adubação Solução 1 Válvula 2", c().telecomando.adubacao.solucao_1.bag_2, "adubacao_sol1_bag2");
-                        }} />
-                      <span class={styles.slider}></span>
-                    </div>
-                  </label>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Solução 2 - Válvula 1</span>
-                    <div class={styles.toggle}>
-                      <input type="checkbox" checked={c().telecomando.adubacao.solucao_2.bag_1} disabled={controlsDisabled()}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          requestValveToggle("Adubação Solução 2 Válvula 1", c().telecomando.adubacao.solucao_2.bag_1, "adubacao_sol2_bag1");
-                        }} />
-                      <span class={styles.slider}></span>
-                    </div>
-                  </label>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Solução 2 - Válvula 2</span>
-                    <div class={styles.toggle}>
-                      <input type="checkbox" checked={c().telecomando.adubacao.solucao_2.bag_2} disabled={controlsDisabled()}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          requestValveToggle("Adubação Solução 2 Válvula 2", c().telecomando.adubacao.solucao_2.bag_2, "adubacao_sol2_bag2");
-                        }} />
-                      <span class={styles.slider}></span>
-                    </div>
-                  </label>
-                </div>
-                <Show when={controlError()}>
-                  <div class={styles.controlError}>
-                    <AlertTriangle size={14} />
-                    <span>{controlError()}</span>
-                  </div>
-                </Show>
-                <Show when={controlsDisabled() && !controlError()}>
-                  <div class={styles.flowNote}>
-                    <Info size={14} />
-                    <span>Controle manual indisponível enquanto backend, ESP32 ou segurança não estiverem liberados.</span>
-                  </div>
-                </Show>
-              </div>
-            </section>
-
-            {/* Sincronização de Agenda Local */}
-            <section class={styles.panel}>
-              <div class={styles.panelHead}>
-                <Calendar size={16} /> Sincronização de Agenda Local
-              </div>
-              <div class={styles.panelBody}>
-                <div class={styles.actionGroup}>
-                  <div class={styles.actionTitle}>Horários de Irrigação</div>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Válvula 1</span>
-                    <div class={styles.timeWrapper}>
-                      <input type="time" class={styles.timeInput} value={c().agendamento.irrigacao.conjunto_1}
-                        onInput={(e) => updateControl((prev) => ({
-                          ...prev, agendamento: { ...prev.agendamento, irrigacao: { ...prev.agendamento.irrigacao, conjunto_1: e.currentTarget.value } }
-                        }))} />
-                    </div>
-                  </label>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Válvula 2</span>
-                    <div class={styles.timeWrapper}>
-                      <input type="time" class={styles.timeInput} value={c().agendamento.irrigacao.conjunto_2}
-                        onInput={(e) => updateControl((prev) => ({
-                          ...prev, agendamento: { ...prev.agendamento, irrigacao: { ...prev.agendamento.irrigacao, conjunto_2: e.currentTarget.value } }
-                        }))} />
-                    </div>
-                  </label>
-                </div>
-
-                <div class={styles.actionGroup} style={{ "margin-bottom": "0" }}>
-                  <div class={styles.actionTitle}>Programação de Fertirrigação</div>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Adubação Solução 1 Válvula 1</span>
-                    <div class={styles.timeWrapper}>
-                      <input type="time" class={styles.timeInput} value={c().agendamento.adubacao.sol_1_bag_1}
-                        onInput={(e) => updateControl((prev) => ({
-                          ...prev, agendamento: { ...prev.agendamento, adubacao: { ...prev.agendamento.adubacao, sol_1_bag_1: e.currentTarget.value } }
-                        }))} />
-                    </div>
-                  </label>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Adubação Solução 1 Válvula 2</span>
-                    <div class={styles.timeWrapper}>
-                      <input type="time" class={styles.timeInput} value={c().agendamento.adubacao.sol_1_bag_2}
-                        onInput={(e) => updateControl((prev) => ({
-                          ...prev, agendamento: { ...prev.agendamento, adubacao: { ...prev.agendamento.adubacao, sol_1_bag_2: e.currentTarget.value } }
-                        }))} />
-                    </div>
-                  </label>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Adubação Solução 2 Válvula 1</span>
-                    <div class={styles.timeWrapper}>
-                      <input type="time" class={styles.timeInput} value={c().agendamento.adubacao.sol_2_bag_1}
-                        onInput={(e) => updateControl((prev) => ({
-                          ...prev, agendamento: { ...prev.agendamento, adubacao: { ...prev.agendamento.adubacao, sol_2_bag_1: e.currentTarget.value } }
-                        }))} />
-                    </div>
-                  </label>
-                  <label class={styles.switchRow}>
-                    <span class={styles.switchLabel}>Adubação Solução 2 Válvula 2</span>
-                    <div class={styles.timeWrapper}>
-                      <input type="time" class={styles.timeInput} value={c().agendamento.adubacao.sol_2_bag_2}
-                        onInput={(e) => updateControl((prev) => ({
-                          ...prev, agendamento: { ...prev.agendamento, adubacao: { ...prev.agendamento.adubacao, sol_2_bag_2: e.currentTarget.value } }
-                        }))} />
-                    </div>
-                  </label>
-                </div>
-              </div>
-            </section>
-          </div>
+            demonstration={demonstration()} onDemonstrationChange={setDemonstration} emergency={sysData().seguranca.parada_emergencia} />}
         </Show>
 
         {/* ─── PÁGINA 3: ALARMES ──────────────────────── */}
@@ -1083,66 +705,6 @@ export default function App() {
           </section>
         </Show>
 
-        {/* ─── PÁGINA 5: AGENDAMENTOS ─────────────────── */}
-        <Show when={activeTab() === "agendamentos"}>
-          <div class={scenarioStyles.warning}><Calendar size={18}/><span>Os cenários do modelo 3D têm horários, duração e histórico próprios na aba Cenários.</span><button onClick={() => goTo('cenarios')}>Agendar cenário</button></div>
-          <section class={styles.panel}>
-            <div class={styles.panelHead}>
-              <Calendar size={16} /> Agendamentos de Irrigação
-              <button
-                class={styles.btnPrimary}
-                style={{ "margin-left": "auto" }}
-                onClick={() => { resetScheduleForm(); setShowScheduleModal(true); }}
-              >
-                + Novo Agendamento
-              </button>
-            </div>
-            <div class={styles.panelBody}>
-              <div class={styles.flowNote} style={{ "margin-top": "0", "margin-bottom": "16px" }}>
-                <Cpu size={14} />
-                <span>Os agendamentos são sincronizados e executados pelo próprio ESP32 (relógio interno), continuando a disparar mesmo se a internet cair.</span>
-              </div>
-              <Show
-                when={schedules().length > 0}
-                fallback={
-                  <div class={styles.noAlarms} style={{ color: "var(--text-secondary)" }}>
-                    <Calendar size={16} />
-                    <span>Nenhum agendamento configurado. Crie um novo agendamento.</span>
-                  </div>
-                }
-              >
-                <div class={styles.itemList}>
-                  <For each={schedules()}>
-                    {(schedule) => (
-                      <div class={styles.listItem} style={{ opacity: schedule.is_enabled ? 1 : 0.55 }}>
-                        <div class={styles.itemInfo}>
-                          <span class={styles.itemName}>{schedule.name}</span>
-                          <span class={styles.itemMeta}>
-                            Válvula {schedule.valve_number} · {Math.floor(schedule.duration_sec / 60)} min · {schedule.schedule_type === 'recurring' ? 'Recorrente' : 'Único'}
-                            {schedule.start_at ? ` · ${new Date(schedule.start_at).toLocaleString()}` : ''}
-                          </span>
-                        </div>
-                        <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
-                          <button
-                            class={styles.btn}
-                            onClick={() => handleToggleSchedule(schedule)}
-                          >
-                            {schedule.is_enabled ? 'Desativar' : 'Ativar'}
-                          </button>
-                          <button class={styles.btn} onClick={() => openEditSchedule(schedule)}>Editar</button>
-                          <button class={styles.btnDanger} onClick={() => handleDeleteSchedule(schedule.id)}>
-                            Excluir
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                  </For>
-                </div>
-              </Show>
-            </div>
-          </section>
-        </Show>
-
         {/* ─── PÁGINA 6: SISTEMA & DISPOSITIVO ────────── */}
         <Show when={activeTab() === "sistema"}>
           <div class={styles.twoCol}>
@@ -1205,115 +767,6 @@ export default function App() {
           </div>
         </Show>
 
-        {/* Schedule Modal */}
-        <Show when={showScheduleModal()}>
-          <div class={styles.modalOverlay} onClick={() => setShowScheduleModal(false)}>
-            <div class={styles.modalContent} onClick={(e) => e.stopPropagation()} style={{ "max-width": "480px", "text-align": "left", "align-items": "stretch" }}>
-              <h3 class={styles.modalTitle}>{editingSchedule() ? 'Editar Agendamento' : 'Novo Agendamento'}</h3>
-              <form onSubmit={handleScheduleSubmit} style={{ display: "flex", "flex-direction": "column", gap: "16px", "margin-top": "16px" }}>
-                <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
-                  <label class={styles.formLabel}>Nome</label>
-                  <input
-                    type="text"
-                    class={styles.formInput}
-                    value={scheduleForm().name}
-                    onInput={(e) => setScheduleForm(prev => ({ ...prev, name: e.currentTarget.value }))}
-                    required
-                    placeholder="Ex: Irrigação Manhã"
-                  />
-                </div>
-                <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
-                  <label class={styles.formLabel}>Válvula</label>
-                  <select
-                    class={styles.formInput}
-                    value={scheduleForm().valve_number}
-                    onChange={(e) => setScheduleForm(prev => ({ ...prev, valve_number: parseInt(e.currentTarget.value) }))}
-                  >
-                    <option value={1}>Válvula 1</option>
-                    <option value={2}>Válvula 2</option>
-                    <option value={3}>Válvula 3</option>
-                    <option value={4}>Válvula 4</option>
-                  </select>
-                </div>
-                <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
-                  <label class={styles.formLabel}>Tipo</label>
-                  <select
-                    class={styles.formInput}
-                    value={scheduleForm().schedule_type}
-                    onChange={(e) => setScheduleForm(prev => ({ ...prev, schedule_type: e.currentTarget.value }))}
-                  >
-                    <option value="one_time">Único</option>
-                    <option value="recurring">Recorrente</option>
-                  </select>
-                </div>
-                <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
-                  <label class={styles.formLabel}>Data/Hora de Início</label>
-                  <input
-                    type="datetime-local"
-                    class={styles.formInput}
-                    value={scheduleForm().start_at}
-                    onInput={(e) => setScheduleForm(prev => ({ ...prev, start_at: e.currentTarget.value }))}
-                  />
-                </div>
-                <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
-                  <label class={styles.formLabel}>Duração (minutos)</label>
-                  <input
-                    type="number"
-                    class={styles.formInput}
-                    min="1"
-                    max="480"
-                    value={Math.floor(scheduleForm().duration_sec / 60)}
-                    onInput={(e) => {
-                      const minutes = parseInt(e.currentTarget.value);
-                      setScheduleForm(prev => ({ ...prev, duration_sec: isNaN(minutes) ? 0 : minutes * 60 }));
-                    }}
-                    required
-                  />
-                </div>
-                <div style={{ display: "flex", "align-items": "center", gap: "8px" }}>
-                  <input
-                    type="checkbox"
-                    checked={scheduleForm().is_enabled}
-                    onChange={(e) => setScheduleForm(prev => ({ ...prev, is_enabled: e.currentTarget.checked }))}
-                  />
-                  <label class={styles.formLabel}>Ativo</label>
-                </div>
-                <div style={{ display: "flex", gap: "12px", "justify-content": "flex-end", "margin-top": "8px" }}>
-                  <button type="button" class={styles.modalCancelBtn} onClick={() => setShowScheduleModal(false)}>
-                    Cancelar
-                  </button>
-                  <button type="submit" class={styles.modalConfirmBtn}>
-                    {editingSchedule() ? 'Atualizar' : 'Criar'}
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        </Show>
-
-        {/* MODAL DE CONFIRMAÇÃO DE CONTROLE */}
-        <Show when={confirmDialog()} keyed>
-          {(dialog) => (
-            <div class={styles.modalOverlay}>
-              <div class={styles.modalContent}>
-                <AlertTriangle size={32} class={styles.modalIcon} />
-                <h3 class={styles.modalTitle}>Confirmar Comando Manual</h3>
-                <p class={styles.modalText}>{dialog.title}</p>
-                <div class={styles.modalActions}>
-                  <button class={styles.modalCancelBtn} onClick={() => setConfirmDialog(null)}>
-                    Cancelar
-                  </button>
-                  <button class={styles.modalConfirmBtn} onClick={() => {
-                    dialog.onConfirm();
-                    setConfirmDialog(null);
-                  }}>
-                    Confirmar
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-        </Show>
       </main>
     </div>
   );

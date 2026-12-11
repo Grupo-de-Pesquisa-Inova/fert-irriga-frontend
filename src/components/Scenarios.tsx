@@ -26,6 +26,7 @@ import {
   SlidersHorizontal,
   ArrowLeft,
 } from "lucide-solid";
+import { createStore, reconcile } from "solid-js/store";
 import catalog from "../data/scenarios.json";
 import {
   deleteScenarioPlan,
@@ -58,6 +59,7 @@ function localInput(value: Date) {
 }
 
 export default function Scenarios(props: {
+  agendaPage: boolean;
   device: string;
   online: boolean;
   backend: boolean;
@@ -74,7 +76,7 @@ export default function Scenarios(props: {
   const [selected, setSelected] = createSignal("cenario-09");
   const [valve, setValve] = createSignal("");
   const [duration, setDuration] = createSignal(300);
-  const [plans, setPlans] = createSignal<ScenarioPlan[]>([]);
+  const [plans, setPlans] = createStore<ScenarioPlan[]>([]);
   const [editing, setEditing] = createSignal("");
   const [name, setName] = createSignal("");
   const [start, setStart] = createSignal(
@@ -180,7 +182,7 @@ export default function Scenarios(props: {
     props.outputs.length === 0 &&
     validDuration();
   const loadPlans = async () => {
-    setPlans(await listScenarioPlans(props.device));
+    setPlans(reconcile((await listScenarioPlans(props.device)) ?? []));
     if (error() === "Não foi possível carregar os agendamentos.") setError("");
   };
   onMount(() => {
@@ -249,6 +251,173 @@ export default function Scenarios(props: {
     }, "Agendamento salvo no servidor.");
   }
 
+  const Agenda = () => (
+    <section class={styles.panel}>
+      <div class={styles.panelHeading}>
+        <h3>
+          <CalendarClock size={17} /> Agenda{" "}
+          <span class={styles.count}>
+            {plans.filter((p) => p.enabled && p.next_at).length}
+          </span>
+        </h3>
+        <button
+          class={styles.textButton}
+          onClick={() => {
+            reset();
+            setActivationMode("schedule");
+            openModal("configure");
+          }}
+        >
+          <Plus size={14} /> Agendar
+        </button>
+      </div>
+      <Show
+        when={plans.length}
+        fallback={
+          <p class={styles.empty}>
+            Nenhuma ativação programada. Escolha um cenário e salve um
+            horário.
+          </p>
+        }
+      >
+        <div class={styles.planGrid}>
+          <For each={plans}>
+            {(p) => (
+              <article class={styles.plan}>
+                <div>
+                  <strong>{p.name}</strong>
+                  <span>
+                    {catalog.find((c) => c.id === p.scenario_id)?.name}
+                  </span>
+                </div>
+                <p>
+                  {p.enabled && p.next_at
+                    ? date(p.next_at)
+                    : "Pausado / finalizado"}
+                  <br />
+                  {p.duration_sec}s ·{" "}
+                  {p.repeat === "daily" ? "Diariamente" : "Uma vez"}
+                </p>
+                <div class={styles.actions}>
+                  <button disabled={busy()} onClick={() => edit(p)}>
+                    Editar
+                  </button>
+                  <button
+                    disabled={busy() || !props.backend}
+                    onClick={() =>
+                      action(
+                        () =>
+                          saveScenarioPlan({
+                            ...p,
+                            enabled: !p.enabled,
+                          }),
+                        p.enabled
+                          ? "Agendamento pausado."
+                          : "Agendamento ativado.",
+                      )
+                    }
+                  >
+                    {p.enabled ? "Pausar" : "Ativar"}
+                  </button>
+                  <button
+                    disabled={busy() || !props.backend}
+                    onClick={() => {
+                      if (
+                        window.confirm(
+                          `Excluir o agendamento “${p.name}”? O histórico será mantido.`,
+                        )
+                      )
+                        void action(
+                          () => deleteScenarioPlan(props.device, p.id),
+                          "Agendamento excluído.",
+                        );
+                    }}
+                  >
+                    Excluir
+                  </button>
+                </div>
+              </article>
+            )}
+          </For>
+        </div>
+      </Show>
+    </section>
+  );
+
+  const History = () => (
+    <section class={styles.panel}>
+      <div class={styles.panelHeading}>
+        <h3>
+          <Activity size={17} /> {props.agendaPage ? "Histórico de execuções" : "Atividade recente"}
+        </h3>
+        <span class={styles.count}>{props.runs.length}</span>
+      </div>
+      <p class={styles.hint}>
+        Confirmações do controlador e falhas de execução.
+      </p>
+      <Show
+        when={props.runs.length}
+        fallback={
+          <p class={styles.empty}>Nenhuma execução registrada.</p>
+        }
+      >
+        <div class={styles.history}>
+          <For
+            each={props.agendaPage || allHistory() ? props.runs : props.runs.slice(0, 4)}
+          >
+            {(r) => (
+              <article class={styles.historyRow}>
+                <div>
+                  <strong>
+                    {catalog.find((c) => c.id === r.scenario_id)
+                      ?.name ?? r.scenario_id}
+                  </strong>
+                  <span>
+                    {date(r.due_at)} · {r.duration_sec}s ·{" "}
+                    {r.plan_id ? "Agendado" : "Manual"}
+                  </span>
+                </div>
+                <span
+                  class={`${styles.status} ${r.status === "failed" || r.status === "uncertain" ? styles.bad : r.status === "cancelled" ? styles.neutral : ""}`}
+                >
+                  {labels[r.status]}
+                </span>
+                <details class={styles.runDetails}>
+                  <summary>Detalhes da execução</summary>
+                  <p>
+                    {r.message ||
+                      (r.status === "completed"
+                        ? "Término confirmado pelo controlador."
+                        : r.status === "cancelled"
+                          ? "Parada confirmada pelo controlador."
+                          : "Acompanhe a confirmação do controlador.")}
+                  </p>
+                  <Show when={r.error_code}>
+                    <code>{r.error_code}</code>
+                  </Show>
+                </details>
+              </article>
+            )}
+          </For>
+        </div>
+        <Show when={!props.agendaPage && props.runs.length > 4}>
+          <button
+            class={styles.textButton}
+            onClick={() => setAllHistory(!allHistory())}
+          >
+            {allHistory()
+              ? "Mostrar menos"
+              : `Ver histórico completo (${props.runs.length})`}
+          </button>
+        </Show>
+      </Show>
+      <p class={styles.footnote}>
+        Sem comunicação, o estado físico da irrigação não pode ser
+        confirmado.
+      </p>
+    </section>
+  );
+
   return (
     <div class={styles.page}>
       <Show when={!props.supported}>
@@ -284,7 +453,13 @@ export default function Scenarios(props: {
           </div>
         </Show>
       </div>
-      <div class={styles.workspace}>
+      <Show when={!props.agendaPage} fallback={
+        <div class={styles.agendaPage}>
+          <Agenda />
+          <div id="execution-history" tabIndex={-1}><History /></div>
+        </div>
+      }>
+        <div class={styles.workspace}>
         <div class={styles.modelColumn}>
           <Suspense fallback={<p>Preparando visualização…</p>}>
             <Greenhouse3D
@@ -336,7 +511,7 @@ export default function Scenarios(props: {
               <button onClick={() => openModal("agenda")}>
                 <CalendarClock size={16} /> Agenda{" "}
                 <span>
-                  {plans().filter((p) => p.enabled && p.next_at).length}
+                  {plans.filter((p) => p.enabled && p.next_at).length}
                 </span>
               </button>
               <button
@@ -379,6 +554,7 @@ export default function Scenarios(props: {
           </Show>
         </div>
       </div>
+      </Show>
       <dialog
         ref={dialog}
         class={styles.modal}
@@ -748,170 +924,11 @@ export default function Scenarios(props: {
             </section>
           </Show>
 
-          <Show when={modalView() === "agenda"}>
-            <section class={styles.panel}>
-              <div class={styles.panelHeading}>
-                <h3>
-                  <CalendarClock size={17} /> Agenda{" "}
-                  <span class={styles.count}>
-                    {plans().filter((p) => p.enabled && p.next_at).length}
-                  </span>
-                </h3>
-                <button
-                  class={styles.textButton}
-                  onClick={() => {
-                    reset();
-                    setActivationMode("schedule");
-                    openModal("configure");
-                  }}
-                >
-                  <Plus size={14} /> Agendar
-                </button>
-              </div>
-              <Show
-                when={plans().length}
-                fallback={
-                  <p class={styles.empty}>
-                    Nenhuma ativação programada. Escolha um cenário e salve um
-                    horário.
-                  </p>
-                }
-              >
-                <div class={styles.planGrid}>
-                  <For each={plans()}>
-                    {(p) => (
-                      <article class={styles.plan}>
-                        <div>
-                          <strong>{p.name}</strong>
-                          <span>
-                            {catalog.find((c) => c.id === p.scenario_id)?.name}
-                          </span>
-                        </div>
-                        <p>
-                          {p.enabled && p.next_at
-                            ? date(p.next_at)
-                            : "Pausado / finalizado"}
-                          <br />
-                          {p.duration_sec}s ·{" "}
-                          {p.repeat === "daily" ? "Diariamente" : "Uma vez"}
-                        </p>
-                        <div class={styles.actions}>
-                          <button disabled={busy()} onClick={() => edit(p)}>
-                            Editar
-                          </button>
-                          <button
-                            disabled={busy() || !props.backend}
-                            onClick={() =>
-                              action(
-                                () =>
-                                  saveScenarioPlan({
-                                    ...p,
-                                    enabled: !p.enabled,
-                                  }),
-                                p.enabled
-                                  ? "Agendamento pausado."
-                                  : "Agendamento ativado.",
-                              )
-                            }
-                          >
-                            {p.enabled ? "Pausar" : "Ativar"}
-                          </button>
-                          <button
-                            disabled={busy() || !props.backend}
-                            onClick={() => {
-                              if (
-                                window.confirm(
-                                  `Excluir o agendamento “${p.name}”? O histórico será mantido.`,
-                                )
-                              )
-                                void action(
-                                  () => deleteScenarioPlan(props.device, p.id),
-                                  "Agendamento excluído.",
-                                );
-                            }}
-                          >
-                            Excluir
-                          </button>
-                        </div>
-                      </article>
-                    )}
-                  </For>
-                </div>
-              </Show>
-            </section>
+          <Show when={modalOpen() && modalView() === "agenda"}>
+            <Agenda />
           </Show>
-          <Show when={modalView() === "history"}>
-            <section class={styles.panel}>
-              <div class={styles.panelHeading}>
-                <h3>
-                  <Activity size={17} /> Atividade recente
-                </h3>
-                <span class={styles.count}>{props.runs.length}</span>
-              </div>
-              <p class={styles.hint}>
-                Confirmações do controlador e falhas de execução.
-              </p>
-              <Show
-                when={props.runs.length}
-                fallback={
-                  <p class={styles.empty}>Nenhuma execução registrada.</p>
-                }
-              >
-                <div class={styles.history}>
-                  <For
-                    each={allHistory() ? props.runs : props.runs.slice(0, 4)}
-                  >
-                    {(r) => (
-                      <article class={styles.historyRow}>
-                        <div>
-                          <strong>
-                            {catalog.find((c) => c.id === r.scenario_id)
-                              ?.name ?? r.scenario_id}
-                          </strong>
-                          <span>
-                            {date(r.due_at)} · {r.duration_sec}s ·{" "}
-                            {r.plan_id ? "Agendado" : "Manual"}
-                          </span>
-                        </div>
-                        <span
-                          class={`${styles.status} ${r.status === "failed" || r.status === "uncertain" ? styles.bad : r.status === "cancelled" ? styles.neutral : ""}`}
-                        >
-                          {labels[r.status]}
-                        </span>
-                        <details class={styles.runDetails}>
-                          <summary>Detalhes da execução</summary>
-                          <p>
-                            {r.message ||
-                              (r.status === "completed"
-                                ? "Término confirmado pelo controlador."
-                                : r.status === "cancelled"
-                                  ? "Parada confirmada pelo controlador."
-                                  : "Acompanhe a confirmação do controlador.")}
-                          </p>
-                          <Show when={r.error_code}>
-                            <code>{r.error_code}</code>
-                          </Show>
-                        </details>
-                      </article>
-                    )}
-                  </For>
-                </div>
-                <Show when={props.runs.length > 4}>
-                  <button
-                    class={styles.textButton}
-                    onClick={() => setAllHistory(!allHistory())}
-                  >
-                    {allHistory()
-                      ? "Mostrar menos"
-                      : `Ver histórico completo (${props.runs.length})`}
-                  </button>
-                </Show>
-              </Show>
-              <p class={styles.footnote}>
-                Sem comunicação, o estado físico da irrigação não pode ser
-                confirmado.
-              </p>
-            </section>
+          <Show when={modalOpen() && modalView() === "history"}>
+            <History />
           </Show>
         </div>
         <Show when={modalView() === "configure"}>

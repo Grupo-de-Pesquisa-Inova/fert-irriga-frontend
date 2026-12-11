@@ -361,6 +361,24 @@
   border-radius: 0;
   padding: 0;
 }
+.agendaPage {
+  display: grid;
+  gap: 24px;
+  margin-bottom: 24px;
+}
+.agendaPage .panel {
+  padding: clamp(16px, 2vw, 28px);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+@media (min-width: 850px) {
+  .agendaPage .plan {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    column-gap: 24px;
+  }
+}
 .panelHeading {
   display: flex;
   align-items: center;
